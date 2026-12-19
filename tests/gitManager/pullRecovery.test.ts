@@ -1,4 +1,4 @@
-import { readFile, readdir, stat } from "fs/promises";
+import { mkdir, readFile, readdir, stat } from "fs/promises";
 import path from "path";
 import git from "isomorphic-git";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -533,5 +533,241 @@ describe("IsomorphicGit conflict scoping and auto-rescue", () => {
         expect(
             await collectFilesUnder(path.join(repo.repoPath, rescue))
         ).toEqual([]);
+    });
+
+    it("preserves 160000 submodule gitlinks (unchanged, bumped, and added) during conflict auto-rescue merge (AME-2175)", async () => {
+        const rescue = `${INBOX}/_冲突备份`;
+        const repo = withCleanup(await createRepoWithOrigin());
+        const sha111v1 = "03bf390bb3f6afea2c17d883c636d2fe0bc6a52f";
+        const sha111v2 = "67cd405b6e89527b3a187faa40588dfa70013674";
+        const sha121 = "ff370ed7fce57edb242c13abbb9dbd13f90873c9";
+        const sha122 = "0af4155194392ee7bd78201d736a0010742ad762";
+        const shaHub = "6244d57e0a24aa4ff3c3589655136611bc88dbdc";
+
+        repo.write(
+            ".gitmodules",
+            [
+                '[submodule "111、Multica平台产物导出"]',
+                "\tpath = 111、Multica平台产物导出",
+                "\turl = https://example.com/111.git",
+                '[submodule "121、我和人生___私密个人仓库"]',
+                "\tpath = 121、我和人生___私密个人仓库",
+                "\turl = https://example.com/121.git",
+                '[submodule "122、我和人生___人生档案底稿库"]',
+                "\tpath = 122、我和人生___人生档案底稿库",
+                "\turl = https://example.com/122.git",
+                "",
+            ].join("\n")
+        );
+        repo.write(`${INBOX}/shared.md`, "base\n");
+        await repo.git.add([".gitmodules", `${INBOX}/shared.md`]);
+        await repo.raw([
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            `160000,${sha111v1},111、Multica平台产物导出`,
+        ]);
+        await repo.raw([
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            `160000,${sha121},121、我和人生___私密个人仓库`,
+        ]);
+        await repo.raw([
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            `160000,${sha122},122、我和人生___人生档案底稿库`,
+        ]);
+        await repo.git.commit("base with 3 submodules");
+
+        // Remote modifies shared.md, bumps 111, and adds a 4th submodule Multica中枢.
+        await repo.git.checkoutLocalBranch("desk");
+        repo.write(`${INBOX}/shared.md`, "remote authoritative\n");
+        await repo.git.add(`${INBOX}/shared.md`);
+        await repo.raw([
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            `160000,${sha111v2},111、Multica平台产物导出`,
+        ]);
+        await repo.raw([
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            `160000,${shaHub},Multica中枢`,
+        ]);
+        await repo.git.commit("remote updates note and submodules");
+        const remoteCommit = await repo.head();
+        await repo.raw([
+            "update-ref",
+            "refs/remotes/origin/main",
+            remoteCommit,
+        ]);
+
+        // Phone edits the same inbox note on main, triggering conflict auto-rescue.
+        await repo.git.checkout("main");
+        await repo.writeAndCommit(
+            `${INBOX}/shared.md`,
+            "phone conflicting draft\n",
+            "phone edit"
+        );
+
+        const { manager, plugin } = createIsomorphicGitManager(repo.repoPath);
+        plugin.settings.mergeStrategy = "none";
+        plugin.settings.rescueFolder = rescue;
+        vi.spyOn(manager, "fetch").mockResolvedValue(undefined);
+
+        await expect(manager.pull()).resolves.toMatchObject({
+            status: "updated",
+        });
+
+        await expect(read(repo, `${INBOX}/shared.md`)).resolves.toBe(
+            "remote authoritative\n"
+        );
+        const rescuedFiles = await collectFilesUnder(
+            path.join(repo.repoPath, rescue)
+        );
+        expect(rescuedFiles).toHaveLength(1);
+        await expect(read(repo, `${rescue}/${rescuedFiles[0]}`)).resolves.toBe(
+            "phone conflicting draft\n"
+        );
+
+        const expectedGitlinks = [
+            `160000 commit ${sha111v2}\t111、Multica平台产物导出`,
+            `160000 commit ${sha121}\t121、我和人生___私密个人仓库`,
+            `160000 commit ${sha122}\t122、我和人生___人生档案底稿库`,
+            `160000 commit ${shaHub}\tMultica中枢`,
+        ];
+        const treeLines = (
+            await repo.raw(["-c", "core.quotepath=false", "ls-tree", "HEAD"])
+        )
+            .split("\n")
+            .filter((line) => line.startsWith("160000 "));
+        expect(treeLines.sort()).toEqual([...expectedGitlinks].sort());
+
+        // Subsequent commit on the phone must keep all 4 gitlinks in HEAD and index.
+        repo.write(`${INBOX}/after.md`, "after merge\n");
+        await manager.stage(`${INBOX}/after.md`, true);
+        await manager.commit({ message: "follow-up phone commit" });
+
+        const treeAfterCommit = (
+            await repo.raw(["-c", "core.quotepath=false", "ls-tree", "HEAD"])
+        )
+            .split("\n")
+            .filter((line) => line.startsWith("160000 "));
+        expect(treeAfterCommit.sort()).toEqual([...expectedGitlinks].sort());
+    });
+
+    it("pulls restored 160000 submodule gitlinks cleanly even when empty submodule directories already exist on disk (AME-2175)", async () => {
+        const repo = withCleanup(await createRepoWithOrigin());
+        const sha111 = "67cd405b6e89527b3a187faa40588dfa70013674";
+        const sha121 = "ff370ed7fce57edb242c13abbb9dbd13f90873c9";
+
+        await repo.writeAndCommit(`${INBOX}/note.md`, "v1\n", "base no subs");
+
+        await repo.git.checkoutLocalBranch("desk");
+        await repo.raw([
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            `160000,${sha111},111、Multica平台产物导出`,
+        ]);
+        await repo.raw([
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            `160000,${sha121},121、我和人生___私密个人仓库`,
+        ]);
+        await repo.git.commit("restore gitlinks");
+        const remoteCommit = await repo.head();
+        await repo.raw([
+            "update-ref",
+            "refs/remotes/origin/main",
+            remoteCommit,
+        ]);
+
+        await repo.git.checkout("main");
+        // Empty directory already exists on disk before pull (triggers isomorphic-git commit-tree path).
+        await mkdir(path.join(repo.repoPath, "121、我和人生___私密个人仓库"), {
+            recursive: true,
+        });
+
+        const { manager, plugin } = createIsomorphicGitManager(repo.repoPath);
+        plugin.settings.rescueFolder = `${INBOX}/_冲突备份`;
+        vi.spyOn(manager, "fetch").mockResolvedValue(undefined);
+
+        await expect(manager.pull()).resolves.toMatchObject({
+            status: "updated",
+        });
+
+        // A follow-up commit must NOT drop the restored 121 gitlink from index/HEAD.
+        repo.write(`${INBOX}/next.md`, "next\n");
+        await manager.stage(`${INBOX}/next.md`, true);
+        await manager.commit({ message: "commit after restore pull" });
+
+        const treeAfterCommit = (
+            await repo.raw(["-c", "core.quotepath=false", "ls-tree", "HEAD"])
+        )
+            .split("\n")
+            .filter((line) => line.startsWith("160000 "));
+        expect(treeAfterCommit.sort()).toEqual(
+            [
+                `160000 commit ${sha111}\t111、Multica平台产物导出`,
+                `160000 commit ${sha121}\t121、我和人生___私密个人仓库`,
+            ].sort()
+        );
+    });
+
+    it("preserves remote 160000 submodule bump during manual conflict materialization (AME-2175)", async () => {
+        const repo = withCleanup(await createRepoWithOrigin());
+        const sha111v1 = "03bf390bb3f6afea2c17d883c636d2fe0bc6a52f";
+        const sha111v2 = "67cd405b6e89527b3a187faa40588dfa70013674";
+
+        repo.write(`${INBOX}/shared.md`, "base\n");
+        await repo.git.add(`${INBOX}/shared.md`);
+        await repo.raw([
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            `160000,${sha111v1},111、Multica平台产物导出`,
+        ]);
+        await repo.git.commit("base");
+
+        await repo.git.checkoutLocalBranch("desk");
+        repo.write(`${INBOX}/shared.md`, "remote\n");
+        await repo.git.add(`${INBOX}/shared.md`);
+        await repo.raw([
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            `160000,${sha111v2},111、Multica平台产物导出`,
+        ]);
+        await repo.git.commit("remote bump");
+        const remoteCommit = await repo.head();
+        await repo.raw([
+            "update-ref",
+            "refs/remotes/origin/main",
+            remoteCommit,
+        ]);
+
+        await repo.git.checkout("main");
+        await repo.writeAndCommit(`${INBOX}/shared.md`, "phone\n", "phone");
+
+        const { manager, plugin } = createIsomorphicGitManager(repo.repoPath);
+        plugin.settings.mergeStrategy = "none";
+        plugin.settings.rescueFolder = "";
+        vi.spyOn(manager, "fetch").mockResolvedValue(undefined);
+
+        await expect(manager.pull()).rejects.toThrow();
+
+        const indexLines = (
+            await repo.raw(["-c", "core.quotepath=false", "ls-files", "-s"])
+        )
+            .split("\n")
+            .filter((line) => line.startsWith("160000 "));
+        expect(indexLines).toEqual([
+            `160000 ${sha111v2} 0\t111、Multica平台产物导出`,
+        ]);
     });
 });

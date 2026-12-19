@@ -683,37 +683,141 @@ export class IsomorphicGit extends GitManager {
         this.emitProgress(progress);
     }
 
+    private createCommitTreeLookup(
+        commitOid: string
+    ): (
+        filepath: string
+    ) => Promise<
+        | { oid: string; mode: number; type: "blob" | "commit" | "tree" }
+        | undefined
+    > {
+        const repo = { ...this.getRepo(), cache: {} };
+        let rootTreePromise: Promise<string | undefined> | undefined;
+        const treeCache = new Map<string, Promise<TreeEntry[] | undefined>>();
+
+        const getRootTree = () => {
+            if (rootTreePromise === undefined) {
+                rootTreePromise = git
+                    .readCommit({ ...repo, oid: commitOid })
+                    .then(({ commit }) => commit.tree)
+                    .catch(() => undefined);
+            }
+            return rootTreePromise;
+        };
+
+        const getTree = (treeOid: string) => {
+            let cached = treeCache.get(treeOid);
+            if (cached === undefined) {
+                cached = git
+                    .readTree({ ...repo, oid: treeOid })
+                    .then(({ tree }) => tree)
+                    .catch(() => undefined);
+                treeCache.set(treeOid, cached);
+            }
+            return cached;
+        };
+
+        return async (filepath: string) => {
+            let currentTree = await getRootTree();
+            if (currentTree === undefined) return undefined;
+            const segments = filepath.split("/");
+            for (let i = 0; i < segments.length; i++) {
+                const tree = await getTree(currentTree);
+                if (tree === undefined) return undefined;
+                const entry = tree.find((item) => item.path === segments[i]);
+                if (entry === undefined) return undefined;
+                if (i === segments.length - 1) {
+                    return {
+                        oid: entry.oid,
+                        mode: Number.parseInt(entry.mode, 8),
+                        type: entry.type,
+                    };
+                }
+                if (entry.type !== "tree") return undefined;
+                currentTree = entry.oid;
+            }
+            return undefined;
+        };
+    }
+
+    private async readTreeEntryAny(
+        commitOid: string,
+        filepath: string
+    ): Promise<
+        | { oid: string; mode: number; type: "blob" | "commit" | "tree" }
+        | undefined
+    > {
+        return this.createCommitTreeLookup(commitOid)(filepath);
+    }
+
     private async readTreeEntry(
         commitOid: string,
         filepath: string
     ): Promise<{ oid: string; mode: number } | undefined> {
-        let currentTree: string;
-        try {
-            const { commit } = await this.wrapFS(
-                git.readCommit({ ...this.getRepo(), oid: commitOid })
-            );
-            currentTree = commit.tree;
-        } catch {
-            return undefined;
-        }
-        const segments = filepath.split("/");
-        for (let i = 0; i < segments.length; i++) {
-            const { tree } = await this.wrapFS(
-                git.readTree({ ...this.getRepo(), oid: currentTree })
-            );
-            const entry = tree.find((item) => item.path === segments[i]);
-            if (entry === undefined) return undefined;
-            if (i === segments.length - 1) {
-                if (entry.type !== "blob") return undefined;
-                return {
-                    oid: entry.oid,
-                    mode: Number.parseInt(entry.mode, 8),
-                };
+        const entry = await this.readTreeEntryAny(commitOid, filepath);
+        if (entry === undefined || entry.type !== "blob") return undefined;
+        return { oid: entry.oid, mode: entry.mode };
+    }
+
+    private async syncGitlinkIndexEntries(
+        commitOid: string,
+        filepaths: string[]
+    ): Promise<void> {
+        if (filepaths.length === 0) return;
+        const lookup = this.createCommitTreeLookup(commitOid);
+        const gitlinks: { filepath: string; oid: string }[] = [];
+        for (const filepath of filepaths) {
+            const entry = await lookup(filepath);
+            if (entry?.type === "commit") {
+                gitlinks.push({ filepath, oid: entry.oid });
             }
-            if (entry.type !== "tree") return undefined;
-            currentTree = entry.oid;
         }
-        return undefined;
+        if (gitlinks.length === 0) return;
+
+        const prepared: {
+            filepath: string;
+            oid: string;
+            stats: Record<string, number>;
+        }[] = [];
+        for (const item of gitlinks) {
+            const vaultPath = normalizePath(
+                this.getRelativeVaultPath(item.filepath)
+            );
+            const segments = vaultPath.split("/");
+            for (let i = 1; i <= segments.length; i++) {
+                const dir = segments.slice(0, i).join("/");
+                if (dir && !(await this.app.vault.adapter.exists(dir))) {
+                    await this.fs.mkdir(dir);
+                }
+            }
+            const rawStats = await this.fs.lstat(vaultPath);
+            prepared.push({
+                filepath: item.filepath,
+                oid: item.oid,
+                stats: {
+                    ctimeSeconds: Math.floor((rawStats.ctimeMs ?? 0) / 1000),
+                    ctimeNanoseconds: 0,
+                    mtimeSeconds: Math.floor((rawStats.mtimeMs ?? 0) / 1000),
+                    mtimeNanoseconds: 0,
+                    dev: rawStats.dev ?? 0,
+                    ino: rawStats.ino ?? 0,
+                    mode: 0o160000,
+                    uid: rawStats.uid ?? 0,
+                    gid: rawStats.gid ?? 0,
+                    size: 0,
+                },
+            });
+        }
+        await this.withGitIndex((index) => {
+            for (const item of prepared) {
+                index.delete({ filepath: item.filepath });
+                index.insert({
+                    filepath: item.filepath,
+                    oid: item.oid,
+                    stats: item.stats,
+                });
+            }
+        });
     }
 
     private async readCommitBlob(
@@ -1180,7 +1284,10 @@ export class IsomorphicGit extends GitManager {
                             true,
                             affectedPaths
                         );
-                        await this.ensureNoIncomingFileCollisions(incoming);
+                        await this.ensureNoIncomingFileCollisions(
+                            incoming,
+                            theirs
+                        );
                         this.plugin.syncSupervisor?.expectWrites(affectedPaths);
 
                         await this.materializeMergeConflictScoped({
@@ -1224,7 +1331,10 @@ export class IsomorphicGit extends GitManager {
                             incoming: changedFiles,
                         })
                     );
-                    await this.ensureNoIncomingFileCollisions(changedFiles);
+                    await this.ensureNoIncomingFileCollisions(
+                        changedFiles,
+                        mergeRes.oid
+                    );
                     // A merge commit exists, but its result has not yet been
                     // installed in the index or working tree.
                     await this.ensureCleanPullWorktree(
@@ -1250,6 +1360,7 @@ export class IsomorphicGit extends GitManager {
                             filepaths,
                         })
                     );
+                    await this.syncGitlinkIndexEntries(mergeRes.oid, filepaths);
                 }
                 await this.wrapFS(
                     git.writeRef({
@@ -1440,18 +1551,34 @@ export class IsomorphicGit extends GitManager {
                     return node;
                 }
 
-                if (conflictSet.has(filepath)) {
-                    if (their && theirType === "blob") {
-                        return {
-                            mode: (await their.mode())
-                                .toString(8)
-                                .padStart(6, "0"),
-                            path: name,
-                            oid: await their.oid(),
-                            type: "blob",
-                        };
+                const toLeafTreeEntry = async (
+                    walker: WalkerEntry | null | undefined,
+                    entryType: string | undefined,
+                    oid: string | undefined
+                ): Promise<TreeEntry | undefined> => {
+                    if (
+                        !walker ||
+                        !oid ||
+                        (entryType !== "blob" && entryType !== "commit")
+                    ) {
+                        return undefined;
                     }
-                    return undefined;
+                    return {
+                        mode: (await walker.mode())
+                            .toString(8)
+                            .padStart(6, "0"),
+                        path: name,
+                        oid,
+                        type: entryType,
+                    };
+                };
+
+                if (conflictSet.has(filepath)) {
+                    return toLeafTreeEntry(
+                        their,
+                        theirType,
+                        await their?.oid()
+                    );
                 }
 
                 const [ourOid, baseOid, theirOid] = await Promise.all([
@@ -1460,22 +1587,18 @@ export class IsomorphicGit extends GitManager {
                     their?.oid(),
                 ]);
                 if (ourOid === baseOid) {
-                    if (!their || theirType !== "blob") return undefined;
-                    return {
-                        mode: (await their.mode()).toString(8).padStart(6, "0"),
-                        path: name,
-                        oid: theirOid!,
-                        type: "blob",
-                    };
+                    return toLeafTreeEntry(their, theirType, theirOid);
                 }
                 if (theirOid === baseOid || ourOid === theirOid) {
-                    if (!ours || ourType !== "blob") return undefined;
-                    return {
-                        mode: (await ours.mode()).toString(8).padStart(6, "0"),
-                        path: name,
-                        oid: ourOid!,
-                        type: "blob",
-                    };
+                    return toLeafTreeEntry(ours, ourType, ourOid);
+                }
+                if (
+                    ours &&
+                    their &&
+                    ourType === "commit" &&
+                    theirType === "commit"
+                ) {
+                    return toLeafTreeEntry(their, theirType, theirOid);
                 }
                 if (
                     ours &&
@@ -1608,8 +1731,39 @@ export class IsomorphicGit extends GitManager {
         }[] = [];
         const stageAddPaths: string[] = [];
         const stageDeletePaths: string[] = [];
+        const gitlinkSyncPaths: string[] = [];
+        const lookupOurs = this.createCommitTreeLookup(localCommit);
+        const lookupBase = this.createCommitTreeLookup(baseCommit);
+        const lookupTheirs = this.createCommitTreeLookup(theirs);
 
         for (const filepath of affectedPaths) {
+            const [oursAny, baseAny, theirAny] = await Promise.all([
+                lookupOurs(filepath),
+                lookupBase(filepath),
+                lookupTheirs(filepath),
+            ]);
+            if (
+                oursAny?.type === "commit" ||
+                baseAny?.type === "commit" ||
+                theirAny?.type === "commit"
+            ) {
+                if (theirAny?.type === "commit") {
+                    if (
+                        !oursAny ||
+                        oursAny.oid === baseAny?.oid ||
+                        conflictSet.has(filepath)
+                    ) {
+                        gitlinkSyncPaths.push(filepath);
+                    }
+                } else if (
+                    oursAny?.type === "commit" &&
+                    !theirAny &&
+                    baseAny?.oid === oursAny.oid
+                ) {
+                    stageDeletePaths.push(filepath);
+                }
+                continue;
+            }
             const [ours, base, their] = await Promise.all([
                 this.readCommitBlob(localCommit, filepath),
                 this.readCommitBlob(baseCommit, filepath),
@@ -1696,6 +1850,9 @@ export class IsomorphicGit extends GitManager {
         for (const filepath of stageAddPaths) {
             await this.wrapFS(git.add({ ...this.getRepo(), filepath }));
         }
+        if (gitlinkSyncPaths.length > 0) {
+            await this.syncGitlinkIndexEntries(theirs, gitlinkSyncPaths);
+        }
         if (stageDeletePaths.length > 0 || unmergedEntries.length > 0) {
             await this.withGitIndex((index) => {
                 for (const filepath of stageDeletePaths) {
@@ -1781,20 +1938,32 @@ export class IsomorphicGit extends GitManager {
     }
 
     private async ensureNoIncomingFileCollisions(
-        files: WalkDifference[]
+        files: WalkDifference[],
+        targetCommit?: string
     ): Promise<void> {
+        const lookupTarget =
+            targetCommit !== undefined
+                ? this.createCommitTreeLookup(targetCommit)
+                : undefined;
         // Ignored untracked files may be absent from statusMatrix.
         for (const file of files) {
+            if (file.type !== "A") continue;
+            const vaultPath = this.getRelativeVaultPath(file.path);
+            if (!(await this.app.vault.adapter.exists(vaultPath))) continue;
             if (
-                file.type === "A" &&
-                (await this.app.vault.adapter.exists(
-                    this.getRelativeVaultPath(file.path)
-                ))
+                lookupTarget !== undefined &&
+                (await lookupTarget(file.path))?.type === "commit"
             ) {
-                throw new Error(
-                    `Cannot pull because an untracked file would be overwritten: ${file.path}`
-                );
+                try {
+                    const stats = await this.fs.lstat(vaultPath);
+                    if (stats.isDirectory()) continue;
+                } catch {
+                    // Fall through to collision error if stat fails.
+                }
             }
+            throw new Error(
+                `Cannot pull because an untracked file would be overwritten: ${file.path}`
+            );
         }
     }
 
@@ -1863,6 +2032,7 @@ export class IsomorphicGit extends GitManager {
                     filepaths,
                 })
             );
+            await this.syncGitlinkIndexEntries(journal.to, filepaths);
         }
         await this.wrapFS(
             git.writeRef({
@@ -1931,17 +2101,21 @@ export class IsomorphicGit extends GitManager {
         }
         // Files the pull adds that exist here but are ignored, so the status
         // matrix does not list them.
+        const lookupTarget = this.createCommitTreeLookup(target);
         for (const file of incoming) {
             if (this.isInsideRescueFolder(file.path, false)) continue;
+            if (file.type !== "A" || local.has(file.path)) continue;
             if (
-                file.type === "A" &&
-                !local.has(file.path) &&
-                (await this.app.vault.adapter.exists(
+                !(await this.app.vault.adapter.exists(
                     this.getRelativeVaultPath(file.path)
                 ))
             ) {
-                local.set(file.path, 2);
+                continue;
             }
+            if ((await lookupTarget(file.path))?.type === "commit") {
+                continue;
+            }
+            local.set(file.path, 2);
         }
         if (local.size === 0) return result;
 

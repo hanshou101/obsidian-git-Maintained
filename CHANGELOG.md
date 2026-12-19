@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file. See [commit-and-tag-version](https://github.com/absolute-version/commit-and-tag-version) for commit guidelines.
 
+## 2.42.0-maintained.4 (obsidian-git-Maintained)
+
+### Bug Fixes
+
+- **mobile (submodules / `160000` gitlinks):** `IsomorphicGit.buildAutoRescuedMergeCommit()` now preserves `type === "commit"` (`mode 160000`) submodule gitlink entries alongside regular `blob` entries when constructing an auto-rescued conflict merge commit (previously any non-`"blob"` leaf entry returned `undefined`, silently dropping all submodule gitlinks while leaving `.gitmodules` behind).
+- **mobile (submodules / pull & index sync):** `IsomorphicGit` now handles incoming `160000` gitlink entries cleanly in `clearPullBlockers()`, `ensureNoIncomingFileCollisions()`, `materializeMergeConflictScoped()`, and post-checkout `syncGitlinkIndexEntries()` (closing `isomorphic-git`'s `commit-tree` checkout skip when an empty submodule directory already exists on disk).
+
 ## 2.42.0-maintained.3 (obsidian-git-Maintained)
 
 - **Automatic conflict rescue during pulls & clean two-parent merge completion**: When **Rescue folder** is configured, conflicting pull files have their clean local versions (from index stage-2 or unmerged local blobs) saved into the rescue folder, remote versions accepted cleanly, and the merge committed cleanly (`buildAutoRescuedMergeCommit` / `rescueCommittedConflicts`)—leaving unrelated dirty edits outside affected paths untouched.
